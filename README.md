@@ -16,7 +16,8 @@ scripts/build.py     hakee otteluohjelmat (TheSportsDB), yhdistää ja kirjoitta
 1. Luo GitHubiin julkinen repositorio `urheiluopas-data` ja lataa tämän kansion sisältö sinne.
 2. **Settings → Pages → Build and deployment → Source: GitHub Actions.**
 3. (Valinnainen) TheSportsDB:n oma API-avain: **Settings → Secrets and variables → Actions →
-   New repository secret**, nimi `THESPORTSDB_KEY`. Ilman avainta käytetään rajoitettua testiavainta.
+   New repository secret**, nimi `THESPORTSDB_KEY`. Ilman avainta käytetään rajoitettua testiavainta,
+   jolloin haku tahdistetaan hitaaksi ja ajo kestää noin 5 minuuttia.
 4. **Actions → Päivitä ohjelmatiedot → Run workflow.** Ensimmäisen ajon jälkeen tiedostot löytyvät osoitteesta
    `https://<käyttäjä>.github.io/urheiluopas-data/v1/FI/2026-11-22.json`.
 5. Sovelluksen `app/build.gradle.kts`:
@@ -31,14 +32,14 @@ scripts/build.py     hakee otteluohjelmat (TheSportsDB), yhdistää ja kirjoitta
 pip install pyyaml
 python scripts/build.py --out public              # hakee lähteestä + manual.yaml
 python scripts/build.py --out public --no-fetch   # vain manual.yaml
-python scripts/build.py --discover Snooker --date 2026-11-28   # lähteen sarjanimet rights.yaml:ia varten
+python scripts/build.py --discover Snooker --date 2026-11-28   # lähteen sarjat ja tunnisteet
 ```
 
 ## Ylläpito
 
 - **Uusi laji tai sarja:** lisää kilpailu `rights.yaml`-tiedostoon (laji, kesto, nimet kolmella kielellä,
-  kanavat maittain, lähde ja tarkistuspäivä). Jos otteluohjelma löytyy TheSportsDB:stä, lisää sarjan nimi
-  kohtaan `thesportsdb.league` (tarkista `--discover`-komennolla). Sovellukseen lisätään lajin nimi
+  kanavat maittain, lähde ja tarkistuspäivä). Jos otteluohjelma löytyy TheSportsDB:stä, lisää sarjan tunniste
+  kohtaan `thesportsdb.id` (näkyy sarjan sivun osoitteessa thesportsdb.com-sivustolla). Sovellukseen lisätään lajin nimi
   (`sportLabel` ja `strings.xml`), jos laji on uusi.
 - **Darts ja snooker:** turnaukset lähetetään sessioina, joten ne lisätään `manual.yaml`-tiedostoon
   sessio kerrallaan (aika, kesto ja nimi), kun turnauksen ohjelma julkaistaan.
