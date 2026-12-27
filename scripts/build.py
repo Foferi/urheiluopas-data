@@ -60,6 +60,7 @@ query LiigaPanel($panelId: ID!, $limit: Int!, $offset: Int!) {
 """
 KATSOMO_CLIENT_VERSION = "5.5.0"
 TSDB_DAY_LIMIT = 3          # ilmaisavaimella eventsday.php palauttaa enintään 3 ottelua
+TSDB_FREE_INTERVAL = 6.5    # sekuntia pyyntöjen välissä ilmaistason rajalla
 TSDB_MAX_WAITS = 5          # montako kertaa ajon aikana odotetaan pyyntörajan nollautumista
 TSDB_LIIGA_NAMES = {"TPS Turku": "TPS", "Vaasan Sport": "Sport"}    # samat nimet kuin Katsomossa
 NHL_SCHEDULE = "https://api-web.nhle.com/v1/schedule"
@@ -125,7 +126,8 @@ class TsdbClient:
 
     def __init__(self) -> None:
         # Ilmaisavaimen raja on dokumentoitu 30/min, mutta käytännössä 429 tulee jo noin 10 pyynnön jälkeen.
-        self.interval = 0.7 if os.environ.get("THESPORTSDB_KEY") else 6.5
+        # Omakin avain voi olla ilmaistasoa, joten ensimmäinen 429 pudottaa nopeuden (ks. events).
+        self.interval = 0.7 if os.environ.get("THESPORTSDB_KEY") else TSDB_FREE_INTERVAL
         self.waits_left = TSDB_MAX_WAITS
         self.last_request = float("-inf")
 
@@ -140,6 +142,7 @@ class TsdbClient:
                 if err.code != 429 or not self.waits_left:
                     raise
                 self.waits_left -= 1
+                self.interval = TSDB_FREE_INTERVAL
                 print("  TheSportsDB: pyyntöraja täynnä, odotetaan minuutti.", file=sys.stderr)
                 time.sleep(61)
 
