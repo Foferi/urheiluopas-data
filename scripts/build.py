@@ -14,7 +14,7 @@ JSON-tiedostot, joita sovellus lukee:
 Käyttö:
   python scripts/build.py --out public
   python scripts/build.py --out public --days 10 --no-fetch     # vain manual.yaml
-  python scripts/build.py --discover Soccer --date 2026-11-22    # listaa lähteen sarjanimet
+  python scripts/build.py --discover Soccer --date 2026-11-22    # listaa lähteen sarjat
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -40,8 +41,27 @@ LANGS = ("fi", "sv", "en")
 DEFAULT_TZ = "Europe/Helsinki"
 TSDB_BASE = "https://www.thesportsdb.com/api/v1/json"
 KATSOMO_LIIGA_PANEL = "55SV6AGGC0BmnIEaqigd96"
-KATSOMO_PANEL_QUERY = "9ff092585150e045a6b98a87ec217b3447b98818c7384081f916c029a6b1caf8"
+# Kysely lähetetään aina kokonaisena. Pelkkä tunniste (persisted query) lakkaa toimimasta, kun MTV päivittää sivunsa.
+KATSOMO_PANEL_QUERY = """
+query LiigaPanel($panelId: ID!, $limit: Int!, $offset: Int!) {
+  panel(id: $panelId) {
+    ... on SportEventPanel {
+      content(input: {limit: $limit, offset: $offset}) {
+        pageInfo { hasNextPage nextPageOffset totalCount }
+        cards { content {
+          title league isLiveContent
+          playableFrom { isoString }
+          labels { style displayFrom { isoString } }
+        } }
+      }
+    }
+  }
+}
+"""
 KATSOMO_CLIENT_VERSION = "5.5.0"
+TSDB_DAY_LIMIT = 3          # ilmaisavaimella eventsday.php palauttaa enintään 3 ottelua
+TSDB_MAX_WAITS = 5          # montako kertaa ajon aikana odotetaan pyyntörajan nollautumista
+TSDB_LIIGA_NAMES = {"TPS Turku": "TPS", "Vaasan Sport": "Sport"}    # samat nimet kuin Katsomossa
 NHL_SCHEDULE = "https://api-web.nhle.com/v1/schedule"
 NHL_VIAPLAY = {
     "FI": ("viaplay", "https://content.viaplay.fi/pcdash-fi/urheilu/jaakiekko/nhl?language=fi",
@@ -100,13 +120,28 @@ def tsdb_key() -> str:
     return os.environ.get("THESPORTSDB_KEY") or "123"
 
 
-def tsdb_events_day(day: date, sport: str) -> list[dict]:
-    q = urllib.parse.urlencode({"d": day.isoformat(), "s": sport})
-    url = f"{TSDB_BASE}/{tsdb_key()}/eventsday.php?{q}"
-    req = urllib.request.Request(url, headers={"User-Agent": "urheiluopas-data/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        payload = json.load(r)
-    return payload.get("events") or []
+class TsdbClient:
+    """Tahdistaa TheSportsDB-pyynnöt ja odottaa, jos pyyntöraja (HTTP 429) tulee vastaan."""
+
+    def __init__(self) -> None:
+        # Ilmaisavaimen raja on dokumentoitu 30/min, mutta käytännössä 429 tulee jo noin 10 pyynnön jälkeen.
+        self.interval = 0.7 if os.environ.get("THESPORTSDB_KEY") else 6.5
+        self.waits_left = TSDB_MAX_WAITS
+        self.last_request = float("-inf")
+
+    def events(self, endpoint: str, **params) -> list[dict]:
+        url = f"{TSDB_BASE}/{tsdb_key()}/{endpoint}.php?{urllib.parse.urlencode(params)}"
+        while True:
+            time.sleep(max(0.0, self.last_request + self.interval - time.monotonic()))
+            self.last_request = time.monotonic()
+            try:
+                return load_json(url).get("events") or []
+            except urllib.error.HTTPError as err:
+                if err.code != 429 or not self.waits_left:
+                    raise
+                self.waits_left -= 1
+                print("  TheSportsDB: pyyntöraja täynnä, odotetaan minuutti.", file=sys.stderr)
+                time.sleep(61)
 
 
 def parse_tsdb_start(e: dict) -> datetime | None:
@@ -122,34 +157,63 @@ def parse_tsdb_start(e: dict) -> datetime | None:
 
 
 def fetch_provider_events(rights: dict, days: list[date]) -> list[Event]:
-    """Hakee TheSportsDB:stä ne sarjat, joille rights.yaml antaa sarjanimen."""
-    wanted: dict[tuple[str, str], str] = {}
-    for cid, c in rights.items():
-        t = c.get("thesportsdb") or {}
-        if t.get("sport") and t.get("league"):
-            wanted[(t["sport"], t["league"])] = cid
-    sports = sorted({s for s, _ in wanted})
+    """Hakee TheSportsDB:stä ne sarjat, joille rights.yaml antaa sarjan tunnisteen.
+
+    Päivähaku kertoo, mitä kierroksia päivänä pelataan. Jos päivähaku tuli täyteen,
+    loput ottelut haetaan kierroshaulla, joka palauttaa koko kierroksen.
+    """
+    client = TsdbClient()
     out: list[Event] = []
-    for day in days:
-        for sport in sports:
+    # Lähimmät päivät ensin: jos raja tulee vastaan, puutteet osuvat kauimmaisiin päiviin.
+    ordered_days = days[1:] + days[:1]
+    leagues = {cid: c["thesportsdb"]["id"] for cid, c in rights.items() if (c.get("thesportsdb") or {}).get("id")}
+    found: dict[str, dict[str, dict]] = {cid: {} for cid in leagues}
+    fetched_rounds: set[tuple] = set()
+    for day in ordered_days:
+        for cid, league_id in leagues.items():
             try:
-                events = tsdb_events_day(day, sport)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
-                print(f"  ! {sport} {day}: haku epäonnistui ({err}); käytetään vain manual.yaml", file=sys.stderr)
-                continue
-            for e in events:
-                cid = wanted.get((sport, e.get("strLeague", "")))
-                start = parse_tsdb_start(e)
-                if not cid or not start or not e.get("strHomeTeam"):
+                listed = client.events("eventsday", d=day.isoformat(), l=league_id)
+                found[cid].update({e["idEvent"]: e for e in listed})
+                if len(listed) < TSDB_DAY_LIMIT:
                     continue
-                out.append(Event(cid, start, e["strHomeTeam"], e.get("strAwayTeam") or "", source="thesportsdb"))
+                for season, number in sorted({(e.get("strSeason"), e.get("intRound")) for e in listed}, key=str):
+                    if not season or not number or (cid, season, number) in fetched_rounds:
+                        continue
+                    full = client.events("eventsround", id=league_id, r=number, s=season)
+                    found[cid].update({e["idEvent"]: e for e in full})
+                    fetched_rounds.add((cid, season, number))
+            except (OSError, ValueError) as err:
+                print(f"  ! {cid} {day}: haku epäonnistui ({err}); ohjelma voi olla vajaa", file=sys.stderr)
+
+    for cid, events in found.items():
+        count = 0
+        for e in events.values():
+            start = parse_tsdb_start(e)
+            if not start or not e.get("strHomeTeam") or e.get("strPostponed") == "yes":
+                continue
+            if not days[0] <= start.date() <= days[-1]:
+                continue
+            home, away = e["strHomeTeam"], e.get("strAwayTeam") or ""
+            if cid == "liiga":
+                home, away = TSDB_LIIGA_NAMES.get(home, home), TSDB_LIIGA_NAMES.get(away, away)
+            out.append(Event(cid, start, home, away, source="thesportsdb"))
+            count += 1
+        print(f"TheSportsDB {cid}: {count} ottelua.")
     return out
 
 
 def load_json(url: str, headers: dict[str, str] | None = None) -> dict:
+    """Hakee JSONin ja yrittää uudelleen, jos vika on ohimenevä (verkkovirhe tai HTTP 5xx)."""
     request = urllib.request.Request(url, headers={"User-Agent": "urheiluopas-data/1.0", **(headers or {})})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.load(response)
+    for delay in (3, 10, None):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return json.load(response)
+        except OSError as err:
+            if delay is None or (isinstance(err, urllib.error.HTTPError) and err.code < 500):
+                raise
+            time.sleep(delay)
+    raise AssertionError("ei saavuteta")
 
 
 def katsomo_liiga_cards() -> list[dict]:
@@ -157,11 +221,11 @@ def katsomo_liiga_cards() -> list[dict]:
     offset = 0
     while True:
         query = urllib.parse.urlencode({
-            "operationName": "Panel",
+            "operationName": "LiigaPanel",
+            "query": KATSOMO_PANEL_QUERY,
             "variables": json.dumps({
-                "panelId": KATSOMO_LIIGA_PANEL, "limit": 20, "offset": offset, "includeProgress": False,
+                "panelId": KATSOMO_LIIGA_PANEL, "limit": 20, "offset": offset,
             }),
-            "extensions": json.dumps({"persistedQuery": {"version": 1, "sha256Hash": KATSOMO_PANEL_QUERY}}),
         })
         response = load_json(f"https://nordic-gateway.mtv.a2d.tv/graphql?{query}", {
             "client-name": "mtv-web", "client-version": KATSOMO_CLIENT_VERSION,
@@ -169,7 +233,9 @@ def katsomo_liiga_cards() -> list[dict]:
         })
         if response.get("errors"):
             raise ValueError(response["errors"][0]["message"])
-        content = response["data"]["panel"]["content"]
+        content = ((response.get("data") or {}).get("panel") or {}).get("content")
+        if not content:
+            raise ValueError("Katsomon ottelulistaa ei löytynyt")
         cards.extend(card["content"] for card in content["cards"])
         page = content["pageInfo"]
         if not page["hasNextPage"]:
@@ -296,7 +362,9 @@ def fetch_nhl_events(days: list[date]) -> list[Event]:
             if product.get("type") != "sport":
                 continue
             label = product["content"]["title"]
-            parts = re.split(r"\s+[-–—]\s+", re.sub(r"\s*\([^()]*\)\s*$", "", label), maxsplit=1)
+            # "Viaplay NHL-måndag: Minnesota - Vegas (…)" -> "Minnesota - Vegas"
+            matchup = re.sub(r"^[^:]*:\s+|\s*\([^()]*\)\s*$", "", label)
+            parts = re.split(r"\s+[-–—]\s+", matchup, maxsplit=1)
             if len(parts) != 2:
                 continue
             epg = product["epg"]
@@ -571,13 +639,14 @@ def build(out: Path, days_ahead: int, fetch: bool) -> None:
 
 
 def discover(sport: str, day: date) -> None:
-    events = tsdb_events_day(day, sport)
-    leagues: dict[str, int] = {}
+    events = TsdbClient().events("eventsday", d=day.isoformat(), s=sport)
+    leagues: dict[tuple[str, str], int] = {}
     for e in events:
-        leagues[e.get("strLeague", "?")] = leagues.get(e.get("strLeague", "?"), 0) + 1
+        league = (e.get("idLeague", "?"), e.get("strLeague", "?"))
+        leagues[league] = leagues.get(league, 0) + 1
     print(f"{sport} {day}: {len(events)} tapahtumaa")
-    for name, n in sorted(leagues.items(), key=lambda x: -x[1]):
-        print(f"  {n:3d}  {name}")
+    for (league_id, name), n in sorted(leagues.items(), key=lambda x: -x[1]):
+        print(f"  {n:3d}  {league_id}  {name}")
 
 
 def main() -> None:
@@ -585,7 +654,7 @@ def main() -> None:
     p.add_argument("--out", type=Path, default=ROOT / "public")
     p.add_argument("--days", type=int, default=7, help="montako päivää eteenpäin")
     p.add_argument("--no-fetch", action="store_true", help="käytä vain käsin ylläpidettyjä ohjelmatietoja")
-    p.add_argument("--discover", metavar="SPORT", help="listaa lähteen sarjanimet, esim. Soccer, Darts, Snooker")
+    p.add_argument("--discover", metavar="SPORT", help="listaa lähteen sarjat ja tunnisteet, esim. Soccer, Darts, Snooker")
     p.add_argument("--date", type=date.fromisoformat, default=date.today())
     a = p.parse_args()
     if a.discover:
